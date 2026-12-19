@@ -125,6 +125,13 @@ Helper functions (called by `neuroj` and `njprep`)
 - `mergejson`: a bash/jq script to merge all converted files under a subject-folder to a single `subject.jbids` file
 - `tsv2json`: a Perl script to convert tsv/csv to JSON
 
+Viewers
+
+- `njv`, `njv.py`, `njv.js`: print a BJData (or JSON) file as indented text, with typed N-D arrays, long
+  arrays and structures of arrays (BJData Draft 4) summarised; the same output in Perl, Python and
+  JavaScript (`njv.js` runs with Node.js, `node njv.js file.bjd`, or in a web page as the global `njv`).
+  Options: `--max-data N`, `--max-str N`, `--debug`, `--big-endian`
+
 
 `neuroj` and `njprep` data conversion overview
 ---------------
