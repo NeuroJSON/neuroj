@@ -127,9 +127,9 @@ Helper functions (called by `neuroj` and `njprep`)
 
 Viewers
 
-- `njv`, `njv.py`, `njv.js`: print a BJData (or JSON) file as indented text, with typed N-D arrays, long
-  arrays and structures of arrays (BJData Draft 4) summarised; the same output in Perl, Python and
-  JavaScript (`njv.js` runs with Node.js, `node njv.js file.bjd`, or in a web page as the global `njv`).
+- `njv`, `njv.py`, `njv.js`: print a BJData (Draft 4), UBJSON (`--big-endian`) or JSON file as indented
+  text, with typed N-D arrays, long arrays, structures of arrays and extension types summarised, and
+  reject files that break the spec; the same output in Perl, Python and JavaScript (`njv.js` runs with Node.js, `node njv.js file.bjd`, or in a web page as the global `njv`).
   Options: `--max-data N`, `--max-str N`, `--debug`, `--big-endian`
 
 

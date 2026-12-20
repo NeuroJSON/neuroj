@@ -1,16 +1,12 @@
 #!/usr/bin/env node
 /**
- * njv.js - BJData/Binary JSON viewer with SOA support (a JavaScript port of neuroj's njv)
+ * njv.js - print the outline of a BJData (Draft 4), UBJSON or JSON file; a JavaScript port of njv (Perl)
  *
  *   node njv.js file.bjd [--max-data 100] [--max-str 200] [--debug] [--big-endian]
  *
  * As a module: const njv = require('./njv.js'); console.log(njv(bytes, {maxData: 100}));
  * In a web page (<script src="njv.js">): the global njv(bytes, options) returns the same text.
- *
- * The text is that of njv (Perl) and njv.py: objects and lists as indented JSON-like text,
- * typed N-D arrays as <[dims] row: [first values]...>, long arrays as <N values: [...]...>,
- * structure-of-arrays (BJData Draft 4) as <SOA column|row dims=[...]> [records], extensions
- * as <ext:id:hex>. Options: maxData (100), maxStr (200), bigEndian (false), debug (false).
+ * Options: maxData (100), maxStr (200), debug (false), bigEndian (false). The text is that of njv.
  *
  * Copyright (c) 2026 Qianqian Fang <q.fang at neu.edu>. BSD 3-Clause License (see LICENSE).
  */
@@ -25,299 +21,333 @@
 }(typeof self !== 'undefined' ? self : this, function () {
     'use strict';
 
-    function njv(buf, opt) {
+    function run(data, opt) {    // returns {text, ok}
         opt = opt || {};
         var MAXD = opt.maxData !== undefined ? opt.maxData : 100, MAXS = opt.maxStr !== undefined ? opt.maxStr : 200;
-        var LE = !opt.bigEndian, logs = opt.debug ? [] : null;
-        var b = buf instanceof Uint8Array ? buf : new Uint8Array(buf), dv = new DataView(b.buffer, b.byteOffset, b.byteLength);
-        var pos = 0, depth = 0;
-        var M = {i: [1, 'Int8'], U: [1, 'Uint8'], I: [2, 'Int16'], u: [2, 'Uint16'], l: [4, 'Int32'], m: [4, 'Uint32'],
-                 L: [8, 'BigInt64'], M: [8, 'BigUint64'], h: [2, 'Uint16'], d: [4, 'Float32'], D: [8, 'Float64'], C: [1, 'Uint8'], B: [1, 'Uint8']};
-        var INT = 'iUIulmLM', NUM = INT + 'hdD', FIXED = NUM + 'CB';
+        var BIG = !!opt.bigEndian, buf = data instanceof Uint8Array ? data : new Uint8Array(data);
+        var dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength), out = [];
 
-        function log(msg) { if (logs) logs.push('# ' + ('      ' + pos).slice(-6) + ': ' + new Array(depth + 1).join('  ') + msg); }
-        function rem() { return b.length - pos; }
-        function peek() { return pos < b.length ? String.fromCharCode(b[pos]) : ''; }
-        function rd(n) { if (pos + n > b.length) throw new Error('EOF at ' + pos); var r = b.subarray(pos, pos + n); pos += n; return r; }
-        function rc() { return String.fromCharCode(rd(1)[0]); }
-        function half(v) {
-            var s = (v >> 15) & 1, e = (v >> 10) & 31, m = v & 1023;
-            return e === 0 && m === 0 ? 0 : e === 31 ? (m === 0 ? (s ? -Infinity : Infinity) : NaN)
-                : (1 - 2 * s) * (e ? (1 + m / 1024) * Math.pow(2, e - 15) : m / 1024 * Math.pow(2, -14));
+        // DataView readers and sizes of the fixed-size types; bigEndian reads UBJSON (and BJData Draft 1)
+        var M = {i: 'Int8', U: 'Uint8', I: 'Int16', u: 'Uint16', l: 'Int32', m: 'Uint32', L: 'BigInt64', M: 'BigUint64',
+                 h: 'Uint16', d: 'Float32', D: 'Float64', C: 'Uint8', B: 'Uint8'};
+        var SZ = {i: 1, U: 1, I: 2, u: 2, l: 4, m: 4, L: 8, M: 8, h: 2, d: 4, D: 8, C: 1, B: 1};
+        var INT = /^[iUIulmLM]$/;
+
+        // reserved extension types: name, payload bytes, display function of the DataView at the payload
+        function f7(x) { return g(x, 7); }
+        var EXT = {1: ['epoch_s', 4, function (v) { return '' + v.getUint32(0, true); }],
+            2: ['epoch_us', 8, function (v) { return '' + v.getBigInt64(0, true); }],
+            3: ['epoch_ns', 12, function (v) { return v.getBigInt64(0, true) + '.' + ('00000000' + v.getUint32(8, true)).slice(-9); }],
+            4: ['date', 4, function (v) { return v.getInt16(0, true) + '-' + d2(v.getUint8(2)) + '-' + d2(v.getUint8(3)); }],
+            5: ['time_s', 4, function (v) { return d2(v.getUint8(0)) + ':' + d2(v.getUint8(1)) + ':' + d2(v.getUint8(2)); }],
+            6: ['datetime_us', 8, function (v) { return '' + v.getBigInt64(0, true); }],
+            7: ['timedelta_us', 8, function (v) { return '' + v.getBigInt64(0, true); }],
+            8: ['complex64', 8, function (v) { return f7(v.getFloat32(0, true)) + g(v.getFloat32(4, true), 7, '+') + 'i'; }],
+            9: ['complex128', 16, function (v) { return g(v.getFloat64(0, true), 15) + g(v.getFloat64(8, true), 15, '+') + 'i'; }],
+            10: ['uuid', 16, function (v, r) { var h = hex(r); return [h.slice(0, 8), h.slice(8, 12), h.slice(12, 16), h.slice(16, 20), h.slice(20)].join('-'); }]};
+
+        var PRE = MAXD < 4 ? MAXD : 4;    // values shown of a container longer than maxData
+        var pos = 0, depth = 0;
+        var row = false, rec = 0, cnt = 0, payload = 0, OFF = [];    // the SoA being read
+
+        function die(msg) { var e = new Error(msg); e.njv = true; throw e; }
+        function d2(x) { return (x < 10 ? '0' : '') + x; }
+        function hex(r) { var s = ''; for (var i = 0; i < r.length; i++) s += (r[i] < 16 ? '0' : '') + r[i].toString(16); return s; }
+        function rep(s, n) { return n > 0 ? new Array(n + 1).join(s) : ''; }
+
+        function g(x, p, plus) {    // C's %.<p>g, with Perl's names of the non-finite numbers
+            var s;
+            if (x !== x) s = 'NaN';
+            else if (!isFinite(x)) s = x < 0 ? '-Inf' : 'Inf';
+            else if (x === 0) s = 1 / x < 0 ? '-0' : '0';
+            else {
+                var e = +x.toExponential(p - 1).split('e')[1];
+                if (e < -4 || e >= p) {
+                    s = x.toExponential(p - 1).replace(/\.?0+e/, 'e').replace(/e([+-])(\d)$/, 'e$10$2');
+                } else {
+                    s = x.toFixed(p - 1 - e);
+                    if (s.indexOf('.') >= 0) s = s.replace(/\.?0+$/, '');
+                }
+            }
+            return (plus && s[0] !== '-' ? '+' : '') + s;
         }
-        function num(mk, at) {
-            var t = M[mk], o = at === undefined ? pos : at;
-            if (o + t[0] > b.length) throw new Error('EOF at ' + o);
-            if (at === undefined) pos += t[0];
-            var v = dv['get' + t[1]](o, LE);
-            return mk === 'h' ? half(v) : v;
+        function nv(x) { return x === 0 ? '0' : g(x, 15); }    // a float as Perl prints it
+
+        function half(v) {    // IEEE 754 half precision
+            var s = v >> 15, e = v >> 10 & 31, f = v & 1023;
+            if (e === 31) return f ? NaN : s ? -Infinity : Infinity;
+            return (s ? -1 : 1) * (e ? 1024 + f : 2 * f) * Math.pow(2, e - 25);
         }
-        function rint(mk) { return Number(num(mk === undefined ? rc() : mk)); }
-        function str(bytes) {
-            try { return new TextDecoder('utf-8', {fatal: true}).decode(bytes); } catch (e) { return String.fromCharCode.apply(null, bytes); }
+
+        // reading bytes
+        function fits(n) { if (n > buf.length - pos) die('a count larger than the data'); }
+        function take(n) { fits(n); pos += n; return pos - n; }    // the offset of the n bytes taken
+        function bytes(n) { var o = take(n); return buf.subarray(o, o + n); }
+        function take1() { return String.fromCharCode(buf[take(1)]); }
+        function peek() { return pos < buf.length ? String.fromCharCode(buf[pos]) : ''; }
+        function eat(c) { if (peek() !== c) return false; pos++; return true; }    // consume c if it is next
+        function skipN() { while (buf[pos] === 78) pos++; return peek(); }    // skip no-ops, return the next byte
+        function mk(c) { return /^[!-~]$/.test(c) ? "'" + c + "'" : '0x' + hex([c ? c.charCodeAt(0) : 0]); }
+        function prod(d) { var n = 1; for (var i = 0; i < d.length; i++) n *= d[i]; return n; }
+
+        function raw(t, at) {    // the number of type t at offset at, or taken from the input
+            if (at === undefined) at = take(SZ[t]);
+            var v = dv['get' + M[t]](at, !BIG);
+            return t === 'h' ? half(v) : v;
         }
-        function rstr() { var n = rint(); return n ? str(rd(n)) : ''; }
-        function dims() {
-            var et, c, d = [];
-            if (peek() === '$') { rd(1); et = rc(); }
-            if (peek() === '#') { rd(1); c = rint(); }
-            if (c && et) { for (var k = 0; k < c; k++) d.push(Number(num(et))); }
-            else if (c) { for (var k2 = 0; k2 < c; k2++) d.push(rint()); }
-            else { while (peek() !== ']') d.push(value()); rd(1); }
-            log('dims: ' + d.join(' '));
+        function int(t, at) { return Number(raw(t, at)); }
+
+        function num(t, at) {    // a value of fixed-size type t, as text
+            var v = raw(t, at);
+            return t === 'h' || t === 'D' ? nv(v) : t === 'd' ? g(v, 7) : t === 'C' ? quote([v]) : '' + v;
+        }
+
+        function uint() {    // an integer with its marker: a count, length or dimension
+            var t = take1();
+            if (!INT.test(t)) die('expected an integer, found ' + mk(t));
+            var v = int(t);
+            if (v < 0) die('negative count ' + v);
+            return v;
+        }
+
+        // text
+        var ESC = {'\n': '\\n', '\t': '\\t', '\r': '\\r'};
+        function latin1(r) {
+            var s = '';
+            for (var i = 0; i < r.length; i += 32768) s += String.fromCharCode.apply(null, r.subarray ? r.subarray(i, i + 32768) : r.slice(i, i + 32768));
+            return s;
+        }
+        var UTF8 = typeof TextDecoder !== 'undefined' ? new TextDecoder('utf-8', {fatal: true, ignoreBOM: true}) : null;
+        function utf8(r) {
+            for (var i = 0; i < r.length && r[i] < 128; i++);
+            if (i === r.length || !UTF8) return latin1(r);
+            try { return UTF8.decode(r instanceof Uint8Array ? r : new Uint8Array(r)); } catch (e) { return latin1(r); }
+        }
+        function cut(s) {
+            if (s.length <= MAXS) return s;
+            var c = Array.from(s), h = Math.trunc(MAXS / 2);
+            return c.length > MAXS ? c.slice(0, h).join('') + '...' + c.slice(-h).join('') : s;
+        }
+
+        function quote(r, m) {    // bytes as a quoted string (UTF-8 if valid, else Latin-1); H, a big number, unquoted
+            var s = cut(utf8(r));
+            if (m === 'H') return s;
+            return '"' + s.replace(/["\\]/g, '\\$&').replace(/[\x00-\x1f]/g, function (c) {
+                return ESC[c] || '\\u' + ('000' + c.charCodeAt(0).toString(16)).slice(-4);
+            }) + '"';
+        }
+        function key() { return quote(bytes(uint())); }
+        function ind(s) { return s.replace(/\n/g, '\n  '); }
+        function more(n, l) { return n > l.length ? l.concat(['... (' + (n - l.length) + ' more)']) : l; }    // l of n items
+        function cap(l) { return more(l.length, l.length > MAXD ? l.slice(0, PRE) : l); }
+
+        function arr(l) {    // a list: on one line if short and flat, else an item a line
+            var s = '[' + l.join(', ') + ']';
+            return l.length <= 10 && (s.length < 80 || Array.from(s).length < 80) && s.indexOf('\n') < 0 ? s
+                : '[\n' + l.map(function (x) { return '  ' + ind(x); }).join(',\n') + '\n]';
+        }
+
+        function obj(kv) {    // [name, value] pairs: a member a line
+            if (!kv.length) return '{}';
+            return '{\n' + cap(kv.map(function (p) { return p[0] + ': ' + ind(p[1]); })).map(function (x) { return '  ' + x; }).join(',\n') + '\n}';
+        }
+
+        // values
+        function value(m) {    // one value: its marker is read, or is m in a typed container
+            if (m === undefined) m = take1();
+            if (opt.debug) out.push('# ' + ('     ' + pos).slice(-6) + ': ' + rep('  ', depth) + mk(m));
+            if (m === 'Z') return 'null';
+            if (m === 'T') return 'true';
+            if (m === 'F') return 'false';
+            if (SZ[m]) return num(m);
+            if (m === 'S' || m === 'H') return quote(bytes(uint()), m);
+            if (m === 'E') return ext();
+            if (m === '[' || m === '{') return container(m);
+            die('unknown marker ' + mk(m));
+        }
+
+        function ext() {    // [E][type id][length][payload]
+            var id = uint(), n = uint(), r = bytes(n), e = EXT[id];
+            if (e && n === e[1]) return '<' + e[0] + ': ' + e[2](new DataView(buf.buffer, buf.byteOffset + pos - n, n), r) + '>';
+            return '<ext:' + id + ':' + hex(r) + '>';
+        }
+
+        function items(n, end, f) {    // n items, or items up to the byte end; no-ops before each are skipped
+            var v = [];
+            if (n !== undefined) {
+                fits(n);
+                for (var i = 0; i < n; i++) { skipN(); v.push(f()); }
+                return v;
+            }
+            while (skipN() !== end) v.push(f());
+            pos++;
+            return v;
+        }
+
+        function count() {    // after #: [undefined, [n]], or N-D dims: ['row', dims] for [dims], ['col', dims] for [[dims]]
+            if (!eat('[')) return [undefined, [uint()]];
+            var col = eat('['), d = dims();
+            if (col && !eat(']')) die('expected ] after the dims');
+            return [col ? 'col' : 'row', d];
+        }
+
+        function dims() {    // after [: integers, typed ($) and counted (#), counted, or up to ]
+            var t = eat('$') ? take1() : undefined, n = eat('#') ? uint() : undefined;
+            if (t === undefined) return items(n, ']', uint);
+            if (n === undefined || !INT.test(t)) die('invalid dims type ' + mk(t));
+            fits(n * SZ[t]);
+            var d = [];
+            for (var i = 0; i < n; i++) d.push(int(t));
             return d;
         }
-        function preview(mk, n, size, tag) {
-            var p = [];
-            for (var q = 0; q < 8; q++) p.push(num(mk));
-            pos += (n - 8) * size;
-            return {raw: '<' + tag + '[' + p.slice(0, 4).map(n2s).join(',') + ']...>'};
-        }
-        function typed(mk, c) {
-            if (/^[TF]$/.test(mk)) { var a = []; for (var k = 0; k < c; k++) a.push({bool: rc() === 'T'}); return a; }
-            var sz = M[mk][0];
-            if (c * sz > rem()) return {raw: '<truncated>'};
-            if (c > MAXD) return preview(mk, c, sz, c + ' values: ');
-            var r = [];
-            for (var k3 = 0; k3 < c; k3++) r.push(num(mk));
-            return r;
-        }
-        function sfield() {
-            var mk = peek();
-            if (FIXED.indexOf(mk) >= 0) { rd(1); return {type: 'fixed', bytes: M[mk][0], marker: mk}; }
-            if (/^[TF]$/.test(mk)) { rd(1); return {type: 'bool', bytes: 1}; }
-            if (mk === 'Z') { rd(1); return {type: 'null', bytes: 0}; }
-            if (/^[SH]$/.test(mk)) { rd(1); return {type: 'string', bytes: rint(), enc: 'fixed'}; }
-            if (mk === '[') {
-                rd(1);
-                if (peek() === '$') {
-                    rd(1);
-                    var inner = rc();
-                    if (/^[SH]$/.test(inner)) {
-                        rd(1);
-                        var n = rint(), dict = [];
-                        for (var k = 0; k < n; k++) dict.push(rstr());
-                        return {type: 'string', bytes: n <= 255 ? 1 : n <= 65535 ? 2 : 4, enc: 'dict', dict: dict, im: n <= 255 ? 'U' : n <= 65535 ? 'u' : 'm'};
-                    }
-                    if (INT.indexOf(inner) >= 0) { rd(1); return {type: 'string', bytes: M[inner][0], enc: 'offset', im: inner}; }
-                }
-                var el = [], by = 0;
-                while (peek() !== ']') {
-                    var em = rc();
-                    if (FIXED.indexOf(em) >= 0) { el.push({type: 'fixed', bytes: M[em][0], marker: em}); by += M[em][0]; }
-                    else if (/^[TF]$/.test(em)) { el.push({type: 'bool', bytes: 1}); by += 1; }
-                }
-                rd(1);
-                return {type: 'array', bytes: by, elems: el};
-            }
-            if (mk === '{') {
-                rd(1);
-                var fs = [], bt = 0;
-                while (peek() !== '}') { var nm = rstr(), f = sfield(); f.name = nm; fs.push(f); bt += f.bytes; }
-                rd(1);
-                return {type: 'struct', bytes: bt, fields: fs};
-            }
-            throw new Error('Unknown schema marker: ' + mk);
-        }
-        function dfield(f, base, off) {
-            var at = base + (off || 0);
-            if (f.type === 'fixed') { var v = num(f.marker, at); return f.marker === 'C' ? String.fromCharCode(v) : v; }
-            if (f.type === 'bool') return {bool: b[at] === 84};
-            if (f.type === 'null') return null;
-            if (f.type === 'string') {
-                if (f.enc === 'fixed') { var s = b.subarray(at, at + f.bytes), e = s.length; while (e && !s[e - 1]) e--; return str(s.subarray(0, e)); }
-                if (f.enc === 'dict') { var x = f.dict[Number(num(f.im, at))]; return x === undefined ? '' : x; }
-                var ix = Number(num(f.im, at)), s0 = f.offsets[ix], s1 = f.offsets[ix + 1];
-                return s1 > s0 ? str(f.strbuf.subarray(s0, s1)) : '';
-            }
-            if (f.type === 'array') {
-                var a = [], o = 0;
-                f.elems.forEach(function (el) { a.push(dfield(el, at, o)); o += el.bytes; });
-                return a;
-            }
-            if (f.type === 'struct') {
-                var keys = [], data = {}, o2 = 0;
-                f.fields.forEach(function (g) { keys.push(g.name); data[g.name] = dfield(g, at, o2); o2 += g.bytes; });
-                return {keys: keys, data: data};
-            }
-            return null;
-        }
-        function soa(layout) {
-            log('SOA ' + layout + '-major');
+
+        function container(c) {    // after [ or {: an array or object, optionally with a type ($) and count (#)
+            var o = c === '{';
             depth++;
-            var fs = [], rb = 0;
-            while (peek() !== '}') { var nm = rstr(), f = sfield(); f.name = nm; fs.push(f); rb += f.bytes; }
-            rd(1);
-            while (peek() === 'N') rd(1);
-            if (rc() !== '#') throw new Error('Expected # after SOA schema at ' + pos);
-            var count, d;
-            if (peek() === '[') {
-                rd(1);
-                var cm = peek() === '[';
-                if (cm) rd(1);
-                d = dims();
-                if (cm && peek() === ']') rd(1);
-                count = d.reduce(function (p, q) { return p * q; }, 1);
-            } else {
-                count = rint();
-                d = [count];
+            try {
+                var t = eat('$') ? take1() : undefined;
+                if (t === '{' && !BIG) return soa(!o);
+                if (t !== undefined && !SZ[t] && !BIG) die('invalid container type ' + mk(t));
+                var nc = eat('#') ? count() : [undefined, []], nd = nc[0], d = nc[1];
+                if (t !== undefined && !d.length) die('a typed container without a count');
+                if (o) return obj(items(d[0], '}', function () { return [key(), value(t)]; }));
+                if (t !== undefined) return typed(t, nd, d);
+                return arr(cap(items(d[0], ']', function () { return value(); })));
+            } finally {
+                depth--;
             }
-            var base = pos;
-            rd(rb * count);
-            fs.filter(function (f) { return f.enc === 'offset'; }).forEach(function (f) {
-                f.offsets = [];
-                for (var k = 0; k <= count; k++) f.offsets.push(Number(num(f.im)));
-                var L = f.offsets[f.offsets.length - 1];
-                f.strbuf = L > 0 ? rd(L) : new Uint8Array(0);
-            });
-            var recs = [], dc = count > MAXD ? 4 : count;
-            for (var i = 0; i < dc; i++) {
-                var keys = [], data = {}, co = 0;
-                fs.forEach(function (f) {
-                    keys.push(f.name);
-                    data[f.name] = dfield(f, base, layout === 'column' ? co + i * f.bytes : i * rb + co);
-                    co += layout === 'column' ? f.bytes * count : f.bytes;
-                });
-                recs.push({keys: keys, data: data});
-            }
-            depth--;
-            if (count > MAXD) {
-                return {raw: '<SOA ' + layout + ' dims=[' + d.join(' ') + ']: ' + recs.map(function (r) { return fmt(r); }).join(', ') + ', ... (' + (count - 4) + ' more)>'};
-            }
-            return {soa: layout, dims: d, records: recs};
-        }
-        function arr() {
-            depth++;
-            var et, c;
-            if (peek() === '$') {
-                rd(1);
-                et = rc();
-                log('type: ' + et);
-                if (et === '{') { depth--; return soa('row'); }
-            }
-            if (peek() === '#') {
-                rd(1);
-                if (peek() === '[') {
-                    rd(1);
-                    var col = peek() === '[';
-                    if (col) rd(1);
-                    var d = dims();
-                    if (col && peek() === ']') rd(1);
-                    var tot = d.reduce(function (p, q) { return p * q; }, 1), sz = M[et][0], ord = col ? 'col' : 'row';
-                    depth--;
-                    if (tot * sz > rem()) return {raw: '<[' + d.join(' ') + '] ' + ord + ': truncated>'};
-                    if (tot > MAXD) return preview(et, tot, sz, '[' + d.join(' ') + '] ' + ord + ': ');
-                    var r = [];
-                    for (var k = 0; k < tot; k++) r.push(num(et));
-                    return r;
-                }
-                c = rint();
-                log('count: ' + c);
-            }
-            var out;
-            if (c !== undefined && et !== undefined) out = typed(et, c);
-            else {
-                out = [];
-                if (c !== undefined) { for (var k2 = 0; k2 < c; k2++) out.push(value()); }
-                else { while (peek() !== ']') out.push(value()); rd(1); }
-            }
-            depth--;
-            return out;
-        }
-        function obj() {
-            depth++;
-            var et, c;
-            if (peek() === '$') {
-                rd(1);
-                et = rc();
-                log('type: ' + et);
-                if (et === '{') { depth--; return soa('column'); }
-            }
-            if (peek() === '#') { rd(1); c = rint(); log('count: ' + c); }
-            var keys = [], data = {};
-            function kv() { var k = str(rd(rint())); log('key: ' + k); keys.push(k); data[k] = et !== undefined ? num(et) : value(); }
-            if (c !== undefined) { for (var k3 = 0; k3 < c; k3++) kv(); }
-            else { while (peek() !== '}') kv(); rd(1); }
-            depth--;
-            return {keys: keys, data: data};
-        }
-        function ext() {
-            var id = rint(), n = rint();
-            var h = Array.prototype.map.call(rd(n), function (x) { return ('0' + x.toString(16)).slice(-2); }).join('');
-            return {raw: '<ext:' + id + ':' + h + '>'};
-        }
-        function value() {
-            var mk = rc(), code = mk.charCodeAt(0);
-            log('marker: ' + (code >= 32 && code < 127 ? mk : ('0' + code.toString(16)).slice(-2)));
-            if (mk === 'Z') return null;
-            if (mk === 'N') return value();
-            if (mk === 'T') return {bool: true};
-            if (mk === 'F') return {bool: false};
-            if (NUM.indexOf(mk) >= 0) return num(mk);
-            if (mk === 'C') return String.fromCharCode(rd(1)[0]);
-            if (mk === 'B') return rd(1)[0];
-            if (mk === 'S') return rstr();
-            if (mk === 'H') return 'HighPrec(' + rstr() + ')';
-            if (mk === 'E') return ext();
-            if (mk === '[') { log('array ['); return arr(); }
-            if (mk === '{') { log('object {'); return obj(); }
-            throw new Error("Unknown marker '" + mk + "' at " + (pos - 1));
-        }
-        function n2s(v) {
-            if (typeof v === 'bigint') return v.toString();
-            if (Number.isInteger(v)) return String(v);
-            if (!isFinite(v)) return isNaN(v) ? 'NaN' : (v > 0 ? 'Inf' : '-Inf');
-            return String(Number(v.toPrecision(15)));           // as Perl prints a double
-        }
-        function fmt(v, ind) {
-            ind = ind || 0;
-            var pad = new Array(ind + 1).join('  ');
-            if (v === null || v === undefined) return 'null';
-            if (typeof v === 'number' || typeof v === 'bigint') return n2s(v);
-            if (typeof v === 'boolean') return v ? 'true' : 'false';
-            if (typeof v === 'string') {
-                var s = v.length > MAXS ? v.slice(0, MAXS / 2) + '...' + v.slice(-MAXS / 2) : v;
-                return '"' + s.replace(/"/g, '\\"') + '"';
-            }
-            if (v.raw !== undefined) return v.raw;
-            if (v.bool !== undefined) return v.bool ? 'true' : 'false';
-            if (Array.isArray(v)) {
-                if (!v.length) return '[]';
-                if (v.length > MAXD) return '<array[' + v.length + ']: [' + v.slice(0, 4).map(function (x) { return fmt(x); }).join(', ') + ']...>';
-                var sh = '[' + v.map(function (x) { return fmt(x); }).join(', ') + ']';
-                var nested = v.some(function (x) { return x && typeof x === 'object' && x.bool === undefined && x.raw === undefined; });
-                if (v.length <= 10 && sh.length < 80 && !nested) return sh;
-                return '[\n' + v.map(function (x) { return pad + '  ' + fmt(x, ind + 1); }).join(',\n') + '\n' + pad + ']';
-            }
-            if (v.soa) {
-                return '<SOA ' + v.soa + ' dims=[' + v.dims.join(' ') + ']> [\n'
-                    + v.records.map(function (r) { return pad + '  ' + fmt(r, ind + 1); }).join(',\n') + '\n' + pad + ']';
-            }
-            var keys = v.keys || Object.keys(v).sort(), data = v.keys ? v.data : v;   // (JSON input: keys sorted, as njv)
-            if (!keys.length) return '{}';
-            if (keys.length > MAXD) return '<object[' + keys.length + ']>';
-            return '{\n' + keys.map(function (k) { return pad + '  "' + k + '": ' + fmt(data[k], ind + 1); }).join(',\n') + '\n' + pad + '}';
         }
 
-        // JSON text is shown the same way
-        if (b.length >= 2 && (b[0] === 91 || b[0] === 123) && /^[\s"0-9\-\[\{]$/.test(String.fromCharCode(b[1]))) {
-            try { return fmt(JSON.parse(str(b))); } catch (e) { /* not JSON: BJData */ }
+        function typed(t, nd, d) {    // an array of type t and dims d, N-D if nd (row or col)
+            var n = prod(d), v = [], i;
+            fits(n * (SZ[t] || (/^[TFZ]$/.test(t) ? 0 : 1)));
+            if (!SZ[t]) { for (i = 0; i < n; i++) v.push(value(t)); return arr(cap(v)); }    // UBJSON: any type, no markers
+            for (i = 0; i < (n > MAXD ? PRE : n); i++) v.push(num(t));
+            pos += (n - v.length) * SZ[t];
+            if (!nd && v.length === n) return arr(v);
+            return '<' + (nd ? '[' + d.join(' ') + '] ' + nd : n + ' values') + ': [' + v.join(',') + (v.length < n ? ']...>' : ']>');
         }
-        var out;
-        try {
-            out = fmt(value());
-            if (rem() > 0) out += '\n\n# ' + rem() + ' bytes remaining';
-        } catch (e) {
-            var st = pos > 32 ? pos - 32 : 0, en = Math.min(pos + 64, b.length), lines = ['Error at ' + pos + ': ' + e.message, '', '', 'Hex [' + st + ':' + en + ']:'];   // (njv's message ends in its own newline)
-            for (var o = st; o < en; o += 16) {
-                var c = b.subarray(o, Math.min(o + 16, en));
-                lines.push('  ' + ('000' + o).slice(-4) + ': ' + (Array.prototype.map.call(c, function (x) { return ('0' + x.toString(16)).slice(-2); }).join('') + new Array(33).join(' ')).slice(0, 32)
-                    + '  ' + Array.prototype.map.call(c, function (x) { return x >= 32 && x < 127 ? String.fromCharCode(x) : '.'; }).join(''));
+
+        // structure of arrays: the schema becomes closures giving the text of record i
+        function soa(r) {    // after [${ or {${: row-major for [, column-major for {
+            var saved = [row, rec, cnt, payload, OFF];
+            row = r; rec = 0; OFF = [];
+            try {
+                var f = struct();
+                if (!rec) die('a SoA record of 0 bytes');
+                if (!eat('#')) die('a SoA without a count');
+                var d = count()[1], v = [], i;
+                cnt = prod(d);
+                payload = take(cnt * rec);
+                OFF.forEach(function (x) {    // offset tables and string buffers follow the records, in schema order
+                    fits((cnt + 1) * SZ[x.t]);
+                    for (var j = 0; j <= cnt; j++) x.o.push(int(x.t));
+                    for (j = 0; j < cnt; j++) if (x.o[j] > x.o[j + 1]) die('a decreasing string offset');
+                    x.s = take(x.o[cnt]);
+                });
+                for (i = 0; i < (cnt > MAXD ? PRE : cnt); i++) v.push(f(i));
+                return '<SOA ' + (row ? 'row' : 'column') + ' dims=[' + d.join(' ') + ']> ' + arr(more(cnt, v));
+            } finally {
+                row = saved[0]; rec = saved[1]; cnt = saved[2]; payload = saved[3]; OFF = saved[4];
             }
-            out = lines.join('\n');
         }
-        return logs && logs.length ? logs.join('\n') + '\n' + out : out;
+
+        function leaf(n, dec) {    // a column of n bytes a record, after the bytes of the leaves before it; dec gets the offset
+            var o = rec;
+            rec += n;
+            return function (i) { return dec(payload + (row ? i * rec + o : cnt * o + i * n), n); };
+        }
+
+        function struct() {    // after {: name, field, ..., }
+            var kv = items(undefined, '}', function () { return [key(), field()]; });
+            return function (i) { return obj(kv.map(function (p) { return [p[0], p[1](i)]; })); };
+        }
+
+        function field() {    // a schema type: fixed, T, Z, S/H with a length, {...}, [...], dictionary or offset table
+            var m = take1();
+            if (SZ[m]) return leaf(SZ[m], function (at) { return num(m, at); });
+            if (m === 'T') return leaf(1, function (at) { return buf[at] === 84 ? 'true' : 'false'; });
+            if (m === 'Z') return function () { return 'null'; };
+            if (m === 'S' || m === 'H') return leaf(uint(), function (at, n) {
+                while (n > 0 && buf[at + n - 1] === 0) n--;
+                return quote(buf.subarray(at, at + n), m);
+            });
+            if (m === '{') return struct();
+            if (m !== '[') die('invalid schema marker ' + mk(m));
+            if (!eat('$')) {
+                var e = items(undefined, ']', field);
+                return function (i) { return arr(e.map(function (x) { return x(i); })); };
+            }
+            var t = take1();
+            if (t === 'S' || t === 'H') {    // [$S#n str...: a dictionary, the record holds an index
+                if (!eat('#')) die('a dictionary without a count');
+                var w = items(uint(), '', function () { return quote(bytes(uint()), t); });
+                var it = w.length < 256 ? 'U' : w.length < 65536 ? 'u' : w.length < 4294967296 ? 'm' : 'M';
+                return leaf(SZ[it], function (at) { var k = int(it, at); return k < w.length ? w[k] : 'null'; });
+            }
+            if (!(INT.test(t) && eat(']'))) die('invalid offset type ' + mk(t));
+            var x = {t: t, o: [], s: 0};    // [$t]: an offset table, the record holds an index
+            OFF.push(x);
+            return leaf(SZ[t], function (at) {
+                var k = int(t, at);
+                if (k >= cnt) die('a string index out of range');
+                return quote(buf.subarray(x.s + x.o[k], x.s + x.o[k + 1]));
+            });
+        }
+
+        // JSON, read with sticky patterns over the bytes as Latin-1 text
+        var txt, jp = 0, R = {ws: /[ \t\n\r\f\v]*/y, num: /(-?[\d.eE+-]+|true|false|null)/y, open: /[\[{]/y,
+            str: /"([^"\\]*(?:\\[\s\S][^"\\]*)*)"/y, close: /[ \t\n\r\f\v]*[\]}]/y, comma: /[ \t\n\r\f\v]*,/y,
+            colon: /[ \t\n\r\f\v]*:/y, end: /[ \t\n\r\f\v]*$/y};
+        function match(k) {    // match the pattern k at jp, moving past it
+            R[k].lastIndex = jp;
+            var m = R[k].exec(txt);
+            if (m) jp = R[k].lastIndex;
+            return m;
+        }
+
+        function json() {    // one JSON value at jp, printed as BJData is
+            match('ws');
+            var m = match('num');
+            if (m) return m[1];
+            if ((m = match('str'))) return '"' + cut(utf8(Uint8Array.from(m[1], function (c) { return c.charCodeAt(0); }))) + '"';
+            m = match('open') || die('not JSON');
+            var o = m[0] === '{', v = [], k;
+            while (!match('close')) {
+                if (v.length) match('comma');
+                k = json();
+                if (o) {
+                    match('colon') || die('not JSON');
+                    k = [k, json()];
+                }
+                v.push(k);
+            }
+            return o ? obj(v) : arr(cap(v));
+        }
+
+        var i = 0;
+        while (i < buf.length && /[ \t\n\r\f\v]/.test(String.fromCharCode(buf[i]))) i++;
+        if (buf[i] === 91 || buf[i] === 123) {    // JSON, if it parses
+            txt = typeof Buffer !== 'undefined' ? Buffer.from(buf.buffer, buf.byteOffset, buf.length).toString('latin1') : latin1(buf);
+            var v = [];
+            try { while (!match('end')) v.push(json()); } catch (e) { v = []; }
+            if (v.length) return {text: v.join('\n'), ok: true};
+        }
+        try {    // BJData: one or more values
+            while (skipN() !== '') out.push(value());
+        } catch (e) {
+            out.push('Error at ' + pos + ': ' + (e.njv ? e.message : e.name + ': ' + e.message));
+            for (var o = pos > 32 ? pos - 32 : 0; o < pos + 64 && o < buf.length; o += 16) {
+                var c = buf.subarray(o, o + 16);
+                out.push('  ' + ('00000' + o).slice(-6) + ': ' + (hex(c) + rep(' ', 32)).slice(0, 32) + '  '
+                    + Array.prototype.map.call(c, function (x) { return x >= 32 && x < 127 ? String.fromCharCode(x) : '.'; }).join(''));
+            }
+            return {text: out.join('\n'), ok: false};
+        }
+        return {text: out.join('\n'), ok: true};
     }
+
+    function njv(bytes, opt) { return run(bytes, opt).text; }
 
     njv.main = function (argv) {
         var opt = {}, files = [];
@@ -333,8 +363,9 @@
             process.stderr.write('Usage: njv.js <file> [--max-data N] [--max-str N] [--debug] [--big-endian]\n');
             process.exit(1);
         }
-        var data = require('fs').readFileSync(files[0]);
-        process.stdout.write('# File: ' + files[0] + ' (' + data.length + ' bytes)\n\n' + njv(new Uint8Array(data.buffer, data.byteOffset, data.length), opt) + '\n');
+        var data = require('fs').readFileSync(files[0]), r = run(new Uint8Array(data.buffer, data.byteOffset, data.length), opt);
+        process.stdout.write('# File: ' + files[0] + ' (' + data.length + ' bytes)\n\n' + (r.text ? r.text + '\n' : ''));
+        if (!r.ok) process.exitCode = 1;
     };
 
     return njv;
